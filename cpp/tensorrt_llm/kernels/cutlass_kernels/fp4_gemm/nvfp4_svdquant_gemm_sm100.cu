@@ -284,6 +284,14 @@ void run_tactic(void* out, void const* A, void const* B, void const* sfa, void c
 
 size_t nvfp4_svdquant_gemm_workspace_size(int m, int n, int k, int tactic)
 {
+    if (tactic >= kNvfp4SvdquantGemmNumTactics)
+    {
+#if defined(COMPILE_BLACKWELL_SM103_TMA_GEMMS)
+        return nvfp4_svdquant_gemm_sm103_workspace_size(m, n, k, tactic - kNvfp4SvdquantGemmNumTactics);
+#else
+        throw std::invalid_argument("nvfp4_svdquant_gemm_workspace_size: SM103 tactic is not compiled");
+#endif
+    }
     RuntimeTactic const runtime_tactic = resolve_tactic(tactic);
     switch (runtime_tactic.kernel_shape)
     {
@@ -313,6 +321,15 @@ void nvfp4_svdquant_gemm_run(void* out, void const* A, void const* B, void const
     float const* alpha, void const* D, void const* L1, void const* bias, int m, int n, int k, char* ws, size_t wsBytes,
     cudaStream_t stream, int tactic)
 {
+    if (tactic >= kNvfp4SvdquantGemmNumTactics)
+    {
+#if defined(COMPILE_BLACKWELL_SM103_TMA_GEMMS)
+        return nvfp4_svdquant_gemm_sm103_run(out, A, B, sfa, sfb, alpha, D, L1, bias, m, n, k, ws, wsBytes, stream,
+            tactic - kNvfp4SvdquantGemmNumTactics);
+#else
+        throw std::invalid_argument("nvfp4_svdquant_gemm_run: SM103 tactic is not compiled");
+#endif
+    }
     RuntimeTactic const runtime_tactic = resolve_tactic(tactic);
     switch (runtime_tactic.kernel_shape)
     {
@@ -342,6 +359,23 @@ void nvfp4_svdquant_gemm_run(void* out, void const* A, void const* B, void const
             out, A, B, sfa, sfb, alpha, D, L1, bias, m, n, k, ws, wsBytes, stream, runtime_tactic);
     }
     throw std::invalid_argument("nvfp4_svdquant_gemm_run: invalid kernel shape");
+}
+
+int nvfp4_svdquant_gemm_num_tactics()
+{
+    int device = 0;
+    cudaDeviceProp properties{};
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&properties, device) != cudaSuccess)
+    {
+        return kNvfp4SvdquantGemmNumTactics;
+    }
+#if defined(COMPILE_BLACKWELL_SM103_TMA_GEMMS)
+    if (properties.major == 10 && properties.minor == 3)
+    {
+        return kNvfp4SvdquantGemmMaxNumTactics;
+    }
+#endif
+    return kNvfp4SvdquantGemmNumTactics;
 }
 } // namespace kernels::cutlass_kernels
 

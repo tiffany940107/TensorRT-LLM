@@ -12,19 +12,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the Qwen-Image NVFP4 SVDQuant fused kernels (SM100 / Blackwell):
+"""Unit tests for the Qwen-Image NVFP4 SVDQuant fused Blackwell kernels:
 - nvfp4_svdquant_gemm   : residual NVFP4 GEMM + rank-r LoRA-up == fp4_gemm + D @ L1ᵀ
 - nvfp4_quantize_smooth : NVFP4-quantize(x * pre_quant_scale) byte-identical to fp4_quantize(x*s)
+- svdquant_quantize_down: activation quantization + rank-down in one CuTe DSL kernel
 """
 
 import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers the trtllm torch ops)
+from tensorrt_llm._torch.custom_ops.svdquant_quant_down_custom_op import (
+    IS_SVDQUANT_QUANT_DOWN_AVAILABLE,
+)
 
-_IS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
-skip_sm100 = pytest.mark.skipif(
-    not _IS_SM100, reason="NVFP4 SVDQuant kernels require SM100 (Blackwell)"
+_CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+_IS_SUPPORTED_BLACKWELL = _CAPABILITY in ((10, 0), (10, 3))
+_IS_SM103 = _CAPABILITY == (10, 3)
+skip_supported_blackwell = pytest.mark.skipif(
+    not _IS_SUPPORTED_BLACKWELL,
+    reason="NVFP4 SVDQuant kernels require SM100 or SM103",
 )
 
 _RANK = 32  # SVDQuant low-rank r (== the kernel's LoRA K)
@@ -64,6 +71,9 @@ _GEMM_CASES.extend((129, 3072, 3072, True, tactic) for tactic in range(16, 23))
 # 256x128x256 at 2x2 (token-tail M).
 _GEMM_CASES.extend((6912, 3072, 3072, True, tactic) for tactic in [23, 24])
 _GEMM_CASES.extend([(44, 3072, 3072, True, 25), (129, 3072, 12288, True, 26)])
+if _IS_SM103:
+    # Exercise all appended native K=768 tactics on one representative B300 shape.
+    _GEMM_CASES.extend((129, 6144, 4096, True, tactic) for tactic in range(27, 36))
 
 
 def _sqnr_db(ref: torch.Tensor, got: torch.Tensor) -> float:
@@ -131,7 +141,7 @@ def _make_svdquant_operator_chain():
     return {"fused": fused_chain, "reference": reference_chain}, x
 
 
-@skip_sm100
+@skip_supported_blackwell
 @pytest.mark.parametrize("m, n, k, use_bias, tactic", _GEMM_CASES)
 def test_nvfp4_svdquant_gemm(m, n, k, use_bias, tactic):
     torch.manual_seed(0)
@@ -186,7 +196,7 @@ def test_nvfp4_svdquant_gemm(m, n, k, use_bias, tactic):
         assert _sqnr_db(ref, tuned_out.float()) > 40.0
 
 
-@skip_sm100
+@skip_supported_blackwell
 @pytest.mark.parametrize("m, k", [(256, 3072), (6912, 12288)])
 def test_nvfp4_quantize_smooth(m, k):
     torch.manual_seed(0)
@@ -203,7 +213,40 @@ def test_nvfp4_quantize_smooth(m, k):
     assert torch.equal(sf.view(torch.uint8), sf_ref.view(torch.uint8))
 
 
-@skip_sm100
+@skip_supported_blackwell
+@pytest.mark.skipif(
+    not IS_SVDQUANT_QUANT_DOWN_AVAILABLE,
+    reason="SVDQuant quantize + rank-down CuTe DSL dependencies are unavailable",
+)
+def test_svdquant_quantize_down_matches_original_frontend():
+    """The producer preserves quantization bytes and BF16 rank-down accuracy."""
+    torch.manual_seed(15693)
+    m, k = 129, 4096
+    x = torch.randn((m, k), dtype=torch.bfloat16, device="cuda").contiguous()
+    pqs = (1.0 + 0.25 * torch.randn((k,), dtype=torch.bfloat16, device="cuda")).abs().contiguous()
+    lora_a = (
+        (0.01 * torch.randn((_RANK, k), dtype=torch.float32, device="cuda"))
+        .to(torch.bfloat16)
+        .contiguous()
+    )
+    l2t_smoothed = (pqs.float().unsqueeze(1) * lora_a.t().float()).to(torch.bfloat16).contiguous()
+    l2_merged = l2t_smoothed.t().contiguous()
+    global_scale = (
+        (448.0 * 6.0 / (x.float() * pqs.float()).abs().amax().clamp_min(1.0e-12))
+        .reshape(1)
+        .contiguous()
+    )
+
+    xq_ref, sf_ref = torch.ops.trtllm.nvfp4_quantize_smooth(x, pqs, global_scale)
+    down_ref = torch.mm(x, l2t_smoothed)
+    xq, sf, down = torch.ops.trtllm.svdquant_quantize_down_cute_dsl(x, global_scale, pqs, l2_merged)
+
+    assert torch.equal(xq.view(torch.uint8), xq_ref.view(torch.uint8))
+    assert torch.equal(sf.view(torch.uint8), sf_ref.view(torch.uint8))
+    assert _sqnr_db(down_ref.float(), down.float()) > 50.0
+
+
+@skip_supported_blackwell
 def test_nvfp4_svdquant_fused_matches_reference():
     """The fused operator preserves the unfused single-linear computation."""
     from tensorrt_llm._torch.autotuner import autotune
@@ -216,7 +259,7 @@ def test_nvfp4_svdquant_fused_matches_reference():
     assert _sqnr_db(expected, actual) > 40.0
 
 
-@skip_sm100
+@skip_supported_blackwell
 @pytest.mark.parametrize("implementation", ["fused", "reference"])
 def test_nvfp4_svdquant_operator_cuda_graph(implementation):
     """The ordinary single-stream VisualGen runner captures and replays the full operator."""
@@ -245,7 +288,7 @@ def test_nvfp4_svdquant_operator_cuda_graph(implementation):
     assert _sqnr_db(replay_eager, replay_actual) > 80.0
 
 
-@skip_sm100
+@skip_supported_blackwell
 @pytest.mark.parametrize("implementation", ["fused", "reference"])
 def test_nvfp4_svdquant_operator_torch_compile(implementation):
     """The full operator compiles without graph breaks when CUDA graph mode is not used."""

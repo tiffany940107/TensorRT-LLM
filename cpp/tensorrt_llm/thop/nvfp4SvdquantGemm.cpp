@@ -20,7 +20,8 @@
 //                           smoothing is fused into the quantize -- byte-identical to a separate
 //                           x_hat = x*s elementwise pass followed by fp4_quantize).
 //   nvfp4_svdquant_gemm   : out = alpha * (A @ Bᵀ) + (D @ L1ᵀ), the residual NVFP4 GEMM fused with
-//                           the rank-r LoRA-up via a 2nd tcgen05 MMA in the same accumulator (SM100).
+//                           the rank-r LoRA-up via a 2nd tcgen05 MMA in the same accumulator
+//                           (SM100 incumbent plus native SM103 K768 candidates).
 
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/include/nvfp4_svdquant_gemm.h"
@@ -127,7 +128,7 @@ at::Tensor nvfp4_svdquant_gemm(at::Tensor const& a, at::Tensor const& wq, at::Te
         TORCH_CHECK(biasTensor.scalar_type() == outType, "bias dtype must match the output dtype");
         biasPtr = biasTensor.const_data_ptr();
     }
-    TORCH_CHECK(tactic >= -1 && tactic < tensorrt_llm::kernels::cutlass_kernels::kNvfp4SvdquantGemmNumTactics,
+    TORCH_CHECK(tactic >= -1 && tactic < tensorrt_llm::kernels::cutlass_kernels::nvfp4_svdquant_gemm_num_tactics(),
         "invalid NVFP4 SVDQuant tactic: ", tactic);
     int const tacticId = tactic < 0 ? 0 : static_cast<int>(tactic);
     size_t const wsBytes
@@ -153,7 +154,7 @@ public:
 
     int64_t getNumConfigs() const
     {
-        return tensorrt_llm::kernels::cutlass_kernels::kNvfp4SvdquantGemmNumTactics;
+        return tensorrt_llm::kernels::cutlass_kernels::nvfp4_svdquant_gemm_num_tactics();
     }
 };
 

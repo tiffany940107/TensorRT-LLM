@@ -74,6 +74,13 @@ enum class Nvfp4SvdquantGemmTactic : int
 };
 
 inline constexpr int kNvfp4SvdquantGemmNumTactics = 27;
+inline constexpr int kNvfp4SvdquantGemmSm103K768NumTactics = 9;
+inline constexpr int kNvfp4SvdquantGemmMaxNumTactics
+    = kNvfp4SvdquantGemmNumTactics + kNvfp4SvdquantGemmSm103K768NumTactics;
+
+// Return 36 on SM103 (27 incumbent K128/K256 + 9 native K768) and 27 on
+// every other architecture. Existing tactic IDs remain unchanged.
+int nvfp4_svdquant_gemm_num_tactics();
 
 // Tactic 0 preserves the original 1SM kernel and remains the source-compatible default.
 size_t nvfp4_svdquant_gemm_workspace_size(int m, int n, int k, int tactic = 0);
@@ -81,6 +88,14 @@ size_t nvfp4_svdquant_gemm_workspace_size(int m, int n, int k, int tactic = 0);
 void nvfp4_svdquant_gemm_run(void* out, void const* A, void const* B, void const* sfa, void const* sfb,
     float const* alpha, void const* D, void const* L1, void const* bias, int m, int n, int k, char* workspace,
     size_t workspaceBytes, cudaStream_t stream, int tactic = 0);
+
+// Internal SM103 implementation. Callers should use the architecture-aware
+// functions above and global tactic IDs [27, 36).
+size_t nvfp4_svdquant_gemm_sm103_workspace_size(int m, int n, int k, int tactic);
+
+void nvfp4_svdquant_gemm_sm103_run(void* out, void const* A, void const* B, void const* sfa, void const* sfb,
+    float const* alpha, void const* D, void const* L1, void const* bias, int m, int n, int k, char* workspace,
+    size_t workspaceBytes, cudaStream_t stream, int tactic);
 
 } // namespace kernels::cutlass_kernels
 

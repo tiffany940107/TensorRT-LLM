@@ -1,3 +1,17 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from __future__ import annotations
 
 import enum
@@ -13,6 +27,8 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
+from tensorrt_llm._torch.custom_ops.svdquant_quant_down_custom_op import (
+    IS_SVDQUANT_QUANT_DOWN_AVAILABLE, select_svdquant_quant_down_route)
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import BufferKind
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
@@ -1905,8 +1921,8 @@ class NVFP4SVDLinearMethod(NVFP4LinearMethod):
 
     where ``svdquant_lora_a`` = L2 ``[r, in]`` and ``svdquant_lora_b`` = L1
     ``[out, r]``. The NVFP4 residual reuses the base method; this subclass adds
-    the smoothing + LoRA correction. On the supported SM100 target, the residual
-    and rank-r LoRA-up are fused into one CUTLASS kernel
+    the smoothing + LoRA correction. On supported SM100/SM103 targets, the
+    residual and rank-r LoRA-up are fused into one CUTLASS kernel
     (``nvfp4_svdquant_gemm``), with smoothing folded into quantization.
     """
 
@@ -1925,6 +1941,7 @@ class NVFP4SVDLinearMethod(NVFP4LinearMethod):
         module.svdquant_lora_a = None
         module.svdquant_lora_b = None
         module.register_buffer("_svdquant_l2t_smoothed", None, persistent=False)
+        module.register_buffer("_svdquant_l2_merged", None, persistent=False)
         module.register_buffer("_svdquant_l1_scaled", None, persistent=False)
         module._svdquant_use_fused = False
 
@@ -1972,6 +1989,7 @@ class NVFP4SVDLinearMethod(NVFP4LinearMethod):
                                 and pqs.numel() == lora_a.shape[1])
         if not shapes_are_supported:
             set_derived_buffer("_svdquant_l2t_smoothed", None)
+            set_derived_buffer("_svdquant_l2_merged", None)
             set_derived_buffer("_svdquant_l1_scaled", None)
             module._svdquant_use_fused = False
             return
@@ -1985,16 +2003,19 @@ class NVFP4SVDLinearMethod(NVFP4LinearMethod):
                       module.alpha.reshape(-1)[:1]).to(
                           torch.bfloat16).contiguous())
         set_derived_buffer("_svdquant_l2t_smoothed", l2t_smoothed)
+        set_derived_buffer("_svdquant_l2_merged", l2t_smoothed.t().contiguous())
         set_derived_buffer("_svdquant_l1_scaled", l1_scaled)
         module._svdquant_use_fused = True
+        module._svdquant_quant_down_backend = os.environ.get(
+            "TRTLLM_SVDQUANT_QUANT_DOWN_BACKEND", "auto").lower()
 
     def apply(self, module, input, bias):
         a = getattr(module, "svdquant_lora_a", None)
         b = getattr(module, "svdquant_lora_b", None)
         pqs = getattr(module, "pre_quant_scale", None)
-        # On SM100 the NVFP4 residual GEMM and rank-r LoRA-up are fused into one CUTLASS kernel,
-        # with pre_quant_scale smoothing folded into quantization. Disabling the fused dispatch is
-        # the same-checkpoint reference path used to isolate the kernel's effect.
+        # On SM100/SM103 the NVFP4 residual GEMM and rank-r LoRA-up are fused into one CUTLASS
+        # kernel, with pre_quant_scale smoothing folded into quantization. Disabling the fused
+        # dispatch is the same-checkpoint reference path used to isolate the kernel's effect.
         if a is not None and b is not None and pqs is not None:
             if getattr(module, "_svdquant_use_fused", False):
                 return self._apply_svdquant_gemm(module, input, bias, pqs)
@@ -2027,9 +2048,32 @@ class NVFP4SVDLinearMethod(NVFP4LinearMethod):
         return out.reshape(*orig_shape[:-1], out.shape[-1])
 
     def _apply_svdquant_gemm(self, module, input, bias, pqs):
-        orig_shape, x2d, xq, x_sf = self._prepare_svdquant_input(
-            module, input, pqs)
-        down = torch.mm(x2d, module._svdquant_l2t_smoothed)
+        orig_shape = input.shape
+        x2d = input.reshape(-1, orig_shape[-1]).to(torch.bfloat16).contiguous()
+        requested = getattr(module, "_svdquant_quant_down_backend", "separate")
+        rank = int(module._svdquant_l2_merged.shape[0])
+        route, _ = select_svdquant_quant_down_route(
+            requested,
+            available=IS_SVDQUANT_QUANT_DOWN_AVAILABLE,
+            sm_version=get_sm_version(),
+            m=int(x2d.shape[0]),
+            k=int(x2d.shape[1]),
+            n=int(module.weight.shape[0]),
+            rank=rank,
+        )
+        if route == "fused":
+            global_scale = module.input_scale.to(
+                torch.float32).reshape(1).contiguous()
+            xq, x_sf, down = \
+                torch.ops.trtllm.svdquant_quantize_down_cute_dsl(
+                    x2d,
+                    global_scale,
+                    pqs.to(torch.bfloat16).contiguous(),
+                    module._svdquant_l2_merged,
+                )
+        else:
+            xq, x_sf = self._quantize_svdquant_input(module, x2d, pqs)
+            down = torch.mm(x2d, module._svdquant_l2t_smoothed)
         return self._apply_svdquant_precomputed(
             module,
             orig_shape,
