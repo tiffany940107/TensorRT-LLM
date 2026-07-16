@@ -212,6 +212,9 @@ endif()
 
 if(USING_OSS_CUTLASS_FP4_GEMM)
   set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} fp4_gemm_src)
+  if(TARGET fp4_gemm_sm103_src)
+    set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} fp4_gemm_sm103_src)
+  endif()
   message(STATUS "USING_OSS_CUTLASS_FP4_GEMM")
 endif()
 
