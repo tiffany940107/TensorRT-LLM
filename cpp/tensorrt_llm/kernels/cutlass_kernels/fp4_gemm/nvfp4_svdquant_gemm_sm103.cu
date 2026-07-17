@@ -29,6 +29,7 @@
 #include "cutlass/gemm/gemm.h"
 
 #include "nvfp4_svdquant_gemm_collective_sm103.h"
+#include "nvfp4_svdquant_gemm_epilogue_sm103.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/include/nvfp4_svdquant_gemm.h"
 
@@ -59,6 +60,13 @@ using LayoutC = cutlass::layout::RowMajor;
 constexpr int kAlignmentA = 32;
 constexpr int kAlignmentB = 32;
 constexpr int kAlignmentC = 8;
+// The no-SMEM epilogue writes D directly from registers. Sixteen BF16 elements select CUTLASS's 256-bit store;
+// the TMA schedule below applies to mainloop operand loads, not to this output store.
+constexpr int kAlignmentD = 16;
+constexpr int kAlignmentBias = 8;
+constexpr size_t kOutputAlignmentBytes = kAlignmentD * sizeof(OutputType);
+constexpr size_t kBiasAlignmentBytes = kAlignmentBias * sizeof(OutputType);
+static_assert(kOutputAlignmentBytes == 32, "SM103 256-bit output store requires 32-byte vectors");
 
 template <bool TwoSm>
 struct Config
@@ -70,12 +78,12 @@ struct Config
     using MainloopSchedule
         = cute::conditional_t<TwoSm, cutlass::gemm::KernelTmaWarpSpecialized2SmBlockScaledMxNvf4UltraVs16Sm103,
             cutlass::gemm::KernelTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103>;
-    using FusionOperation
-        = cutlass::epilogue::fusion::LinCombPerColBias<OutputType, float, OutputType, ElementC, float>;
+    using FusionOperation = sm103SvdquantEpilogue::LinCombPerColBiasF32x2Operation<OutputType, float, OutputType,
+        ElementC, float, kAlignmentBias>;
     using CollectiveEpilogue =
         typename cutlass::epilogue::collective::CollectiveBuilder<Arch, cutlass::arch::OpClassTensorOp, MmaTileShape,
             ClusterShape, Shape<_128, _64>, AccumulatorType, ComputeType, ElementC, LayoutC, kAlignmentC, OutputType,
-            LayoutC, kAlignmentC, EpilogueSchedule, FusionOperation>::CollectiveOp;
+            LayoutC, kAlignmentD, EpilogueSchedule, FusionOperation>::CollectiveOp;
     using CollectiveMainloopBase = typename cutlass::gemm::collective::CollectiveBuilder<Arch,
         cutlass::arch::OpClassBlockScaledTensorOp, cute::tuple<ElementType, SfType>, LayoutA, kAlignmentA,
         cute::tuple<ElementType, SfType>, LayoutB, kAlignmentB, AccumulatorType, MmaTileShape, ClusterShape,
@@ -132,6 +140,14 @@ void requireSm103()
     if (status != cudaSuccess || properties.major != 10 || properties.minor != 3)
     {
         throw std::runtime_error("SM103 K768 fused requires compute capability 10.3");
+    }
+}
+
+void requireAligned(void const* pointer, size_t alignment, char const* name)
+{
+    if (reinterpret_cast<uintptr_t>(pointer) % alignment != 0)
+    {
+        throw std::invalid_argument(std::string("SM103 K768 fused: ") + name + " does not meet alignment requirement");
     }
 }
 
@@ -231,7 +247,7 @@ namespace kernels::cutlass_kernels
 {
 size_t nvfp4_svdquant_gemm_sm103_workspace_size(int m, int n, int k, int tacticId)
 {
-    if (m <= 0 || n <= 0 || k <= 0)
+    if (m <= 0 || n <= 0 || k <= 0 || n % sm103K768Fused::kAlignmentD != 0)
     {
         throw std::invalid_argument("SM103 K768 fused: invalid workspace arguments");
     }
@@ -246,11 +262,16 @@ void nvfp4_svdquant_gemm_sm103_run(void* output, void const* a, void const* b, v
     size_t workspaceBytes, cudaStream_t stream, int tacticId)
 {
     if (output == nullptr || a == nullptr || b == nullptr || sfa == nullptr || sfb == nullptr || alpha == nullptr
-        || d == nullptr || l1 == nullptr || m <= 0 || n <= 0 || k <= 0)
+        || d == nullptr || l1 == nullptr || m <= 0 || n <= 0 || k <= 0 || n % sm103K768Fused::kAlignmentD != 0)
     {
         throw std::invalid_argument("SM103 K768 fused: invalid run arguments");
     }
     sm103K768Fused::requireSm103();
+    sm103K768Fused::requireAligned(output, sm103K768Fused::kOutputAlignmentBytes, "output");
+    if (bias != nullptr)
+    {
+        sm103K768Fused::requireAligned(bias, sm103K768Fused::kBiasAlignmentBytes, "bias");
+    }
     auto const& tactic = sm103K768Fused::getTactic(tacticId);
     auto const launch = [&](auto configuration)
     {
