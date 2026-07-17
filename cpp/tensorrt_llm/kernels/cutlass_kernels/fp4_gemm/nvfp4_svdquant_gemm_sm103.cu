@@ -60,8 +60,9 @@ using LayoutC = cutlass::layout::RowMajor;
 constexpr int kAlignmentA = 32;
 constexpr int kAlignmentB = 32;
 constexpr int kAlignmentC = 8;
-// The no-SMEM epilogue writes D directly from registers. Sixteen BF16 elements select CUTLASS's 256-bit store;
-// the TMA schedule below applies to mainloop operand loads, not to this output store.
+// STORE256 (1/3): 16 BF16 elements * 16 bits = 256 bits. This is the compile-time D-vector alignment passed
+// to CUTLASS. The no-SMEM epilogue writes D directly from registers; the TMA schedule below only loads the
+// mainloop operands.
 constexpr int kAlignmentD = 16;
 constexpr int kAlignmentBias = 8;
 constexpr size_t kOutputAlignmentBytes = kAlignmentD * sizeof(OutputType);
@@ -80,6 +81,9 @@ struct Config
             cutlass::gemm::KernelTmaWarpSpecialized1SmBlockScaledMxNvf4UltraVs16Sm103>;
     using FusionOperation = sm103SvdquantEpilogue::LinCombPerColBiasF32x2Operation<OutputType, float, OutputType,
         ElementC, float, kAlignmentBias>;
+    // STORE256 (2/3): CollectiveBuilder forwards kAlignmentD as AlignmentD_. For this no-SMEM layout,
+    // cutlass/epilogue/collective/sm100_epilogue_nosmem.hpp computes a uint256_t VecType and selects
+    // Copy_Atom<SM100_STORE_256bit_CACHE_NOALLOCATION, OutputType>, which lowers to STG.E...256 in SASS.
     using CollectiveEpilogue =
         typename cutlass::epilogue::collective::CollectiveBuilder<Arch, cutlass::arch::OpClassTensorOp, MmaTileShape,
             ClusterShape, Shape<_128, _64>, AccumulatorType, ComputeType, ElementC, LayoutC, kAlignmentC, OutputType,
@@ -267,6 +271,8 @@ void nvfp4_svdquant_gemm_sm103_run(void* output, void const* a, void const* b, v
         throw std::invalid_argument("SM103 K768 fused: invalid run arguments");
     }
     sm103K768Fused::requireSm103();
+    // STORE256 (3/3): the base pointer and every row start must remain 32-byte aligned. The n % 16 checks
+    // above make the BF16 row stride a multiple of 32 bytes.
     sm103K768Fused::requireAligned(output, sm103K768Fused::kOutputAlignmentBytes, "output");
     if (bias != nullptr)
     {
